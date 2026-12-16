@@ -103,6 +103,11 @@ const gridSimulatorSessionSchema = new mongoose.Schema(
             // doc comment for the full design. Replaces `activeReference`.
             pendingBuyLevels: { type: [Number], default: () => [] },
             pendingSellLevels: { type: [Number], default: () => [] },
+            // Armed levels dropped by the GRID_MAX_PENDING_LEVELS_PER_SIDE cap
+            // (farthest from price first) — surfaced in the UI, see
+            // services/gridSimulatorService.js capPendingLevels().
+            droppedBuyLevels: { type: Number, default: 0 },
+            droppedSellLevels: { type: Number, default: 0 },
             lastEventTimestamp: { type: Date, default: null },
             // Deprecated (ADR-031): the old fixed-grid design's per-level
             // armed/disarmed map. No longer read or written by the engine —
@@ -130,6 +135,25 @@ const gridSimulatorSessionSchema = new mongoose.Schema(
         lastFeedPrice: { type: Number, default: null },
 
         processingLockedUntil: { type: Date, default: null },
+
+        // Derived running total of the display-only statutory charges
+        // estimate (ADR-035), so the session-detail endpoint adds up only the
+        // trades since `countedThrough` instead of re-reading the entire
+        // ledger on every request (see gridSimulatorService.getChargesSummary).
+        // Raw, unrounded totals; ignored/rebuilt if `version` doesn't match
+        // gridChargesCalculator's CHARGES_MODEL_VERSION. Safe to delete —
+        // it is rebuilt from the ledger on the next request.
+        chargesCache: {
+            version: { type: Number, default: null },
+            countedThrough: { type: Date, default: null },
+            brokerage: { type: Number, default: 0 },
+            stt: { type: Number, default: 0 },
+            exchangeTxnCharges: { type: Number, default: 0 },
+            sebiFee: { type: Number, default: 0 },
+            stampDuty: { type: Number, default: 0 },
+            gst: { type: Number, default: 0 },
+            total: { type: Number, default: 0 },
+        },
 
         startedAt: { type: Date, default: null },
         stoppedAt: { type: Date, default: null },

@@ -120,15 +120,21 @@ function buildUpdatePayload(sessionDoc, result, source) {
         source,
         state: {
             lastPrice: result.state?.lastPrice ?? sessionDoc.state?.lastPrice ?? null,
-            ...nearestPendingLevels({
-                state: {
-                    pendingBuyLevels: result.state?.pendingBuyLevels ?? sessionDoc.state?.pendingBuyLevels,
-                    pendingSellLevels: result.state?.pendingSellLevels ?? sessionDoc.state?.pendingSellLevels,
-                    activeReference: result.state?.activeReference ?? sessionDoc.state?.activeReference,
-                    holdings: result.state?.holdings ?? sessionDoc.state?.holdings,
+            // `ladder: false` — this payload fires on EVERY processed tick for
+            // every viewer, so it carries only the nearest levels + counts,
+            // never the (potentially thousands-long) armed-level arrays.
+            ...nearestPendingLevels(
+                {
+                    state: {
+                        pendingBuyLevels: result.state?.pendingBuyLevels ?? sessionDoc.state?.pendingBuyLevels,
+                        pendingSellLevels: result.state?.pendingSellLevels ?? sessionDoc.state?.pendingSellLevels,
+                        activeReference: result.state?.activeReference ?? sessionDoc.state?.activeReference,
+                        holdings: result.state?.holdings ?? sessionDoc.state?.holdings,
+                    },
+                    config: sessionDoc.config || {},
                 },
-                config: sessionDoc.config || {},
-            }),
+                { ladder: false },
+            ),
             lastEventTimestamp: result.state?.lastEventTimestamp ?? sessionDoc.state?.lastEventTimestamp ?? null,
             sequence: result.state?.sequence ?? sessionDoc.state?.sequence ?? 0,
         },
@@ -170,10 +176,14 @@ async function processSessionTick(sessionId, { price, timestamp, source }) {
     // next pause/stop transition, this is just a stale in-flight tick.
     if (result.skipped && result.reason === "locked-or-inactive") return;
 
+    // The push is built from `result.state` (which already has the pending
+    // levels) plus this doc's scalar portfolio fields, so don't read the
+    // lots/pending-level arrays back — on a long-running session they are
+    // tens of KB and this runs on every tick.
     const updated = await GridSimulatorSession.findOneAndUpdate(
         { _id: sessionId },
         { $set: { lastFeedCheckAt: new Date(), lastFeedStatus: "LIVE", lastFeedPrice: price } },
-        { new: true },
+        { new: true, projection: { "state.lots": 0, "state.pendingBuyLevels": 0, "state.pendingSellLevels": 0 } },
     );
     if (!updated) return; // session was deleted/not found — nothing left to push
 

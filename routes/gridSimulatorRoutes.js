@@ -77,6 +77,8 @@ function sessionDetail(session, getPortfolioMetrics, tradeCounts = null, charges
             ...nearestPendingLevels({ state: session.state, config: session.config }),
             lastEventTimestamp: session.state.lastEventTimestamp,
             sequence: session.state.sequence,
+            droppedBuyLevels: session.state.droppedBuyLevels || 0,
+            droppedSellLevels: session.state.droppedSellLevels || 0,
         },
         portfolio: getPortfolioMetrics(session, currentPrice),
         tradeCounts,
@@ -444,7 +446,7 @@ function createGridSimulatorRoutes({
         try {
             const session = await getOwnedSession({ GridSimulatorSession, sessionId: req.params.sessionId, userId: req.user.mongoId });
             const tradeCounts = await getTradeCounts({ GridSimulatorTrade, sessionId: req.params.sessionId });
-            const charges = await getChargesSummary({ GridSimulatorTrade, sessionId: req.params.sessionId, segmentClass: session.config.segmentClass });
+            const charges = await getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass: session.config.segmentClass });
             return res.json(sessionDetail(session, getPortfolioMetrics, tradeCounts, charges));
         } catch (error) {
             return handleError(res, error, "Failed to fetch grid simulator session");

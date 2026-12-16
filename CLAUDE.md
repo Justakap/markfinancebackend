@@ -319,6 +319,7 @@ real values:
 - `UPSTOX_INSTRUMENT_MASTER_URL` — override for the instrument master feed
 - `ALLOWED_ORIGINS` / `FRONTEND_URL` — comma-separated CORS allowlist override
 - `ENABLE_VALIDATION_MODE` — force-enable debug/validation routes outside dev
+- `GRID_MAX_PENDING_LEVELS_PER_SIDE` — cap on armed grid levels per side (default 500, 0 = unlimited)
 - `UPSTOX_REQUEST_GAP_MS`, `UPSTOX_MAX_RETRIES`, `UPSTOX_RETRY_BASE_MS`,
   `UPSTOX_RETRY_MAX_MS`, `UPSTOX_QUEUE_CONCURRENCY` — request queue tuning
 - `UPSTOX_LTP_POLL_MS`, `UPSTOX_WS_RECONNECT_MS`,
@@ -798,6 +799,64 @@ above for the architecture). Key points not repeated there:
 passing (`npm test`, exit 0, 0 real failures). No production/shared-
 database test was run this round — all tests use in-memory fakes, same
 pattern as every prior round.
+
+### 2026-12-16 — Grid simulator bandwidth/DB-load fixes (measured, not guessed)
+
+**Measured against the live database:** the NIFTY session document had
+grown to 60 KB (3,176 `pendingBuyLevels`, 602 `pendingSellLevels`, 301
+`lots`; 471K events processed), CRUDEOIL to 27 KB, and its ledger to 85K
+trade rows. Per processed tick the backend was (1) rewriting the *entire*
+`state` — including those arrays — to the database even when nothing
+crossed, (2) re-reading the whole document a second time to build the push,
+(3) pushing the full ladder to every viewer over Socket.IO (33.6 KB/tick
+vs ~0.3 KB needed — a regression from `nearestPendingLevels()` returning
+the whole ladder), and (4) on every session-detail request, scanning every
+filled trade for the charges estimate (~40 MB of reads for NIFTY, enough
+to time the page out). Correction to an earlier note: reads *from* the
+database are inbound to Render, so (4) is a latency/DB-load problem rather
+than Render outbound bandwidth; (1) and (3) are the outbound ones.
+
+- **`processTick` writes only what changed.** The engine changes `lots`/
+  the pending-level arrays/cash/holdings/avgCost/realizedPnL only inside the
+  crossing loop, which always emits a trade. A no-trade tick now `$set`s just
+  `lastPrice`/`lastEventTimestamp`/`sequence` (and a skipped tick only
+  unlocks). Un-migrated pre-ADR-037 sessions still get the full write so
+  their lazy migration is persisted.
+- **`nearestPendingLevels(…, { ladder })`:** always returns
+  `pendingBuyCount`/`pendingSellCount`; with `ladder: true` (REST detail)
+  also the nearest 20 levels per side; the per-tick push passes
+  `ladder: false` (nearest level + counts only). Uses loop min/max instead of
+  `Math.max(...arr)`, which throws `RangeError` on very large arrays.
+- **Post-tick read in `gridSimulatorRealtime`** projects out
+  `lots`/pending arrays (the push is built from `result.state`).
+- **`getChargesSummary` keeps a running total** on the session
+  (`chargesCache`: raw totals + `countedThrough` watermark +
+  `CHARGES_MODEL_VERSION`) and each request sums only trades created since.
+  Rows younger than 30s are counted in the response but not persisted, so a
+  straggling insert (the tick lock is released *before* ledger rows are
+  inserted) or clock skew between backend instances can't be skipped
+  forever. Bump `CHARGES_MODEL_VERSION` in `gridChargesCalculator.js`
+  whenever the rate tables/formula change, or stale totals will be trusted.
+  The first request for a session with no cache does the one-time full pass
+  (NIFTY: ~80K rows) — expect that one request to be slow.
+
+- **Armed-level cap** (`capPendingLevels`, `GRID_MAX_PENDING_LEVELS_PER_SIDE`,
+  default 500, `0` disables): applied only on a trading tick (which already
+  writes the whole ladder), keeps the levels nearest price on each side and
+  counts the rest in `state.droppedBuyLevels`/`droppedSellLevels` (shown in
+  the UI). **Deliberate approximation:** if price later travels back through
+  dropped far levels, those fills don't happen. The first trading tick of an
+  existing over-cap session (NIFTY had 3,176 buys) permanently drops its
+  farthest levels. Not applied to the backtest engine. `lots` (real open
+  inventory) is never capped.
+
+**Still open:** `getTradeCounts` still runs four `countDocuments` per
+detail request; the Orderbook modal's "load everything" fetch (see the
+frontend repo) is ~38 MB for NIFTY; and `marketTick` is broadcast globally
+(`io.emit`, ~1 KB × every tick × every connected client). Also: with more
+than one backend awake, each runs the grid simulator against the same DB
+using its own receipt-time tick timestamps — see the frontend repo's
+2026-12-16 Change History entry.
 
 **Update this section whenever a future session makes a major
 architectural or security change — don't let it go stale.**

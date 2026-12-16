@@ -700,6 +700,45 @@ function makeFakeIo() {
         assert.strictEqual(typeof realtime.handleUpstreamTick, "function");
     });
 
+    await test("bandwidth: the per-tick Socket.IO push carries nearest levels + counts only, never the (huge) armed-level arrays", async () => {
+        const buys = Array.from({ length: 3000 }, (_, i) => 330 - i * 3); // a long-running session's deep buy ladder
+        const session = makeActiveSessionDoc({
+            state: {
+                cash: CONFIG.startingCapital,
+                holdings: 0,
+                avgCost: 0,
+                realizedPnL: 0,
+                lots: [],
+                lastPrice: 340,
+                pendingBuyLevels: buys,
+                pendingSellLevels: [345, 348],
+                lastEventTimestamp: null,
+                sequence: 0,
+                tradeSequence: 0,
+            },
+        });
+        const GridSimulatorSession = makeFakeSessionModel([session]);
+        const GridSimulatorTrade = makeFakeTradeModel();
+        const io = makeFakeIo();
+        realtime.init({ GridSimulatorSession, GridSimulatorTrade, io });
+        realtime.registerSession(session);
+
+        realtime.handleUpstreamTick({ instrumentKey: "NSE_EQ|GICRE", ltp: 339, timestamp: Date.now() }, "ws"); // crosses nothing
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const push = io.emitted.filter((e) => e.event === "gridSimulatorUpdate").pop().payload;
+        assert.strictEqual(push.state.nextBuyLevel, 330);
+        assert.strictEqual(push.state.nextSellLevel, 345);
+        assert.strictEqual(push.state.pendingBuyCount, 3000);
+        assert.strictEqual(push.state.pendingSellCount, 2);
+        assert.ok(!("pendingBuyLevels" in push.state) && !("pendingSellLevels" in push.state), "arrays must not ride along on every tick");
+        assert.ok(JSON.stringify(push).length < 1500, `push should be ~0.3 KB, was ${JSON.stringify(push).length} bytes`);
+
+        const persisted = GridSimulatorSession.docs.get(String(session._id));
+        assert.strictEqual(persisted.state.pendingBuyLevels.length, 3000, "and the stored ladder is untouched by a no-trade tick");
+        realtime.unregisterSession(session._id);
+    });
+
     console.log(`\nGrid simulator realtime tests: ${passed} passed, ${failed} failed`);
     process.exit(failed ? 1 : 0);
 })();

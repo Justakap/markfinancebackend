@@ -24,7 +24,7 @@ const {
     roundPrice,
     annotateRunningState,
 } = require("./gridSimulatorEngine");
-const { summarizeCharges } = require("./gridChargesCalculator");
+const { sumChargesRaw, finalizeChargeTotals, emptyChargeTotals, CHARGE_FIELDS, CHARGES_MODEL_VERSION } = require("./gridChargesCalculator");
 
 const LOCK_DURATION_MS = Number(process.env.GRID_SIMULATOR_LOCK_MS || 30_000);
 const NON_TERMINAL_STATUSES = ["CREATED", "ACTIVE", "PAUSED"];
@@ -247,6 +247,38 @@ function docStateToPlain(doc) {
     };
 }
 
+// Safety cap on armed levels per side. Every fill nets +1 armed level, so a
+// long-running tight grid on a trending instrument accumulates thousands of
+// far-away levels (NIFTY reached 3,176 buys, a 60 KB document rewritten on
+// every trading tick). Past the cap the levels FARTHEST from price are
+// dropped (lowest buys, highest sells) and counted on the session, so the
+// UI can say so. This is a deliberate, disclosed approximation: if price
+// later travels all the way back through dropped levels, those fills do not
+// happen. 0 disables the cap. Applied only on ticks that already write the
+// whole ladder (a trade happened), never to the backtest engine.
+function maxPendingLevelsPerSide(env = process.env) {
+    const raw = Number(env.GRID_MAX_PENDING_LEVELS_PER_SIDE);
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 500;
+}
+
+function capPendingLevels(state, max = maxPendingLevelsPerSide()) {
+    if (!(max > 0)) return { state, droppedBuy: 0, droppedSell: 0 };
+    const buys = state.pendingBuyLevels || [];
+    const sells = state.pendingSellLevels || [];
+    const overBuy = buys.length > max;
+    const overSell = sells.length > max;
+    if (!overBuy && !overSell) return { state, droppedBuy: 0, droppedSell: 0 };
+    return {
+        state: {
+            ...state,
+            pendingBuyLevels: overBuy ? [...buys].sort((a, b) => b - a).slice(0, max) : buys,
+            pendingSellLevels: overSell ? [...sells].sort((a, b) => a - b).slice(0, max) : sells,
+        },
+        droppedBuy: overBuy ? buys.length - max : 0,
+        droppedSell: overSell ? sells.length - max : 0,
+    };
+}
+
 function stateToDocFields(state) {
     return {
         "state.cash": state.cash,
@@ -317,16 +349,36 @@ async function processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId
         const result = processPriceUpdate({ config: claimed.config, state, price, eventTimestamp });
         const nextTradeSequence = state.tradeSequence + result.trades.length;
 
-        await GridSimulatorSession.findOneAndUpdate(
-            { _id: claimed._id },
-            {
-                $set: {
-                    ...stateToDocFields(result.state),
-                    "state.tradeSequence": nextTradeSequence,
-                    processingLockedUntil: null,
-                },
-            },
-        );
+        // Bandwidth: `state.lots`, `pendingBuyLevels` and `pendingSellLevels`
+        // grow with a session's history (a long-running tight grid reaches
+        // thousands of entries — tens of KB), and the engine only ever
+        // changes them or cash/holdings/avgCost/realizedPnL inside the
+        // crossing loop, which always emits a trade. So a tick that produced
+        // no trade needs to persist just the three scalar watermark fields;
+        // rewriting the whole state on every tick (the vast majority of
+        // which cross nothing) was the largest recurring write to the DB.
+        // Exception: a session that predates ADR-037 has its pending levels
+        // synthesized in memory by docStateToPlain() — keep the full write
+        // for it so that lazy migration still gets persisted.
+        const alreadyMigrated = Array.isArray(claimed.state?.pendingBuyLevels) && claimed.state.pendingBuyLevels.length > 0;
+        const setOps = { processingLockedUntil: null };
+        if (result.trades.length > 0 || !alreadyMigrated) {
+            const capped = result.trades.length > 0 ? capPendingLevels(result.state) : { state: result.state, droppedBuy: 0, droppedSell: 0 };
+            result.state = capped.state;
+            Object.assign(setOps, stateToDocFields(result.state), { "state.tradeSequence": nextTradeSequence });
+            if (capped.droppedBuy || capped.droppedSell) {
+                setOps["state.droppedBuyLevels"] = (claimed.state?.droppedBuyLevels || 0) + capped.droppedBuy;
+                setOps["state.droppedSellLevels"] = (claimed.state?.droppedSellLevels || 0) + capped.droppedSell;
+            }
+        } else if (!result.skipped) {
+            Object.assign(setOps, {
+                "state.lastPrice": result.state.lastPrice,
+                "state.lastEventTimestamp": result.state.lastEventTimestamp,
+                "state.sequence": result.state.sequence,
+            });
+        }
+
+        await GridSimulatorSession.findOneAndUpdate({ _id: claimed._id }, { $set: setOps });
 
         let ledgerTrades = result.trades;
         if (result.trades.length) {
@@ -390,14 +442,72 @@ async function getTradeCounts({ GridSimulatorTrade, sessionId }) {
 }
 
 /**
- * DISPLAY-ONLY statutory/brokerage charges estimate across a session's
- * WHOLE ledger (ADR-035) — never affects cash/holdings/realizedPnL. Only
- * the fields the calculator actually needs are selected, since a long-
- * running session's ledger can run into the hundreds/thousands.
+ * Rows younger than this aren't folded into the persisted running total.
+ * processTick releases its lock BEFORE inserting ledger rows, so a later
+ * tick's rows can briefly land ahead of an earlier tick's; advancing the
+ * watermark past "now" could then skip the straggler forever. The margin
+ * also absorbs clock skew between backend instances (several deployments
+ * share this database, and `createdAt` is stamped by whichever one
+ * inserted the row). Rows inside the window are still counted in the
+ * response, just not persisted yet.
  */
-async function getChargesSummary({ GridSimulatorTrade, sessionId, segmentClass }) {
-    const trades = await GridSimulatorTrade.find({ sessionId, qtyFilled: { $gt: 0 } });
-    return summarizeCharges(trades, segmentClass);
+const CHARGES_SETTLE_MS = 30_000;
+
+/**
+ * DISPLAY-ONLY statutory/brokerage charges estimate for a session (ADR-035)
+ * — never affects cash/holdings/realizedPnL.
+ *
+ * The estimate used to re-read EVERY filled trade in the ledger on every
+ * session-detail request (and that request runs on page load, every 30s
+ * while the page is open, and on every socket reconnect). A tight-grid
+ * session reaches 80K+ rows, so that was tens of MB per request — slow
+ * enough to time out the page and a heavy, repeated read from the database.
+ * Charges are additive per trade, so the session instead keeps a running
+ * total (`chargesCache`) and each request adds up only the trades created
+ * since it was last extended. The first request for a session with no cache
+ * (or a stale CHARGES_MODEL_VERSION) does the one-time full pass.
+ *
+ * Persisting the cache is best-effort: it is derived data, so a failed write
+ * only costs a slightly bigger delta next time, never a wrong number.
+ */
+async function getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass, now = Date.now }) {
+    const cutoff = new Date(now() - CHARGES_SETTLE_MS);
+    const cache = session.chargesCache;
+    const cacheUsable = Boolean(cache && cache.version === CHARGES_MODEL_VERSION && cache.countedThrough);
+
+    const base = emptyChargeTotals();
+    if (cacheUsable) CHARGE_FIELDS.forEach((field) => { base[field] = cache[field] || 0; });
+
+    const filter = { sessionId: session._id, qtyFilled: { $gt: 0 } };
+    if (cacheUsable) filter.createdAt = { $gt: new Date(cache.countedThrough) };
+
+    const rows = await GridSimulatorTrade.find(filter, "type qtyFilled fillPrice effectivePrice createdAt", { lean: true });
+    // A row with no createdAt can't be "inside the window", so it counts as
+    // settled rather than being silently dropped from the total.
+    const isTail = (row) => row.createdAt != null && new Date(row.createdAt) > cutoff;
+    const settled = rows.filter((row) => !isTail(row));
+    const tail = rows.filter(isTail);
+
+    const settledTotals = sumChargesRaw(settled, segmentClass);
+    CHARGE_FIELDS.forEach((field) => { settledTotals[field] += base[field]; });
+
+    if (settled.length || !cacheUsable) {
+        try {
+            await GridSimulatorSession.findOneAndUpdate(
+                { _id: session._id },
+                { $set: { chargesCache: { version: CHARGES_MODEL_VERSION, countedThrough: cutoff, ...settledTotals } } },
+            );
+        } catch (error) {
+            console.error("Failed to persist grid charges cache (will recompute next request):", error.message);
+        }
+    }
+
+    const grandTotals = { ...settledTotals };
+    if (tail.length) {
+        const tailTotals = sumChargesRaw(tail, segmentClass);
+        CHARGE_FIELDS.forEach((field) => { grandTotals[field] += tailTotals[field]; });
+    }
+    return finalizeChargeTotals(grandTotals, segmentClass);
 }
 
 /**
@@ -472,48 +582,80 @@ function getPortfolioMetrics(session, currentPrice) {
 }
 
 /**
+ * How many armed levels per side the REST detail response lists. The full
+ * ladder can reach thousands of entries on a long-running tight grid (one
+ * live NIFTY session had 3,176 buy levels), and only the nearest rungs are
+ * ever actionable/visible, so the rest are reported as a count.
+ */
+const LADDER_PREVIEW_SIZE = 20;
+
+function minOf(values) {
+    let min = Infinity;
+    for (const value of values) if (value < min) min = value;
+    return min;
+}
+
+function maxOf(values) {
+    let max = -Infinity;
+    for (const value of values) if (value > max) max = value;
+    return max;
+}
+
+/**
  * ADR-037: the single "Active Reference" display concept is replaced by
- * the two NEAREST currently-armed trigger prices (the full
- * pendingBuyLevels/pendingSellLevels sets are internal engine state, not
- * exposed in full — see gridSimulatorEngine.js's file doc comment for why
- * they can grow over a long session). Falls back to deriving from the
- * legacy `activeReference` for a session not yet migrated (same formula
- * as docStateToPlain() above and scripts/backfillGridPendingLevels.js).
+ * the two NEAREST currently-armed trigger prices, plus how many levels are
+ * armed on each side (`pendingBuyCount`/`pendingSellCount`). The full
+ * pendingBuyLevels/pendingSellLevels sets are internal engine state — see
+ * gridSimulatorEngine.js's file doc comment for why they can grow over a
+ * long session. With `ladder: true` (REST detail) the nearest
+ * LADDER_PREVIEW_SIZE levels per side are also listed, nearest-first, for
+ * the chart; the per-tick Socket.IO push passes `ladder: false` and sends
+ * only the nearest levels and counts, since it fires on every tick for
+ * every viewer. (An earlier revision sent the entire ladder on both — 34 KB
+ * per tick for the NIFTY session instead of 0.3 KB.) Falls back to deriving
+ * from the legacy `activeReference` for a session not yet migrated (same
+ * formula as docStateToPlain() above and scripts/backfillGridPendingLevels.js).
  * Pure/stateless — takes a plain `{ state, config }`-shaped object, same
  * precedent as gridChargesCalculator.js's classifySegmentClass (imported
  * directly where needed, not DI-injected).
  */
-function nearestPendingLevels({ state, config }) {
+function nearestPendingLevels({ state, config }, { ladder = true } = {}) {
     const hasMigrated = Array.isArray(state.pendingBuyLevels) && state.pendingBuyLevels.length > 0;
     if (hasMigrated) {
         const buys = state.pendingBuyLevels;
         const sells = state.pendingSellLevels || [];
-        // ADR-040 UI follow-up: the full ladder, not just the nearest level
-        // on each side — nearest-first, so the UI can show "+N more armed"
-        // without re-sorting itself.
-        return {
-            nextBuyLevel: Math.max(...buys),
-            nextSellLevel: sells.length ? Math.min(...sells) : null,
-            pendingBuyLevels: [...buys].sort((a, b) => b - a),
-            pendingSellLevels: [...sells].sort((a, b) => a - b),
+        const result = {
+            nextBuyLevel: maxOf(buys),
+            nextSellLevel: sells.length ? minOf(sells) : null,
+            pendingBuyCount: buys.length,
+            pendingSellCount: sells.length,
         };
+        if (ladder) {
+            result.pendingBuyLevels = [...buys].sort((a, b) => b - a).slice(0, LADDER_PREVIEW_SIZE);
+            result.pendingSellLevels = [...sells].sort((a, b) => a - b).slice(0, LADDER_PREVIEW_SIZE);
+        }
+        return result;
     }
     // ADR-038: a CREATED session not yet started has no reference at all
     // (neither the legacy activeReference nor config.referencePrice) —
     // genuinely nothing to report yet, never fabricate a number from null.
     const legacyReference = state.activeReference ?? config.referencePrice;
     if (legacyReference == null) {
-        return { nextBuyLevel: null, nextSellLevel: null, pendingBuyLevels: [], pendingSellLevels: [] };
+        const empty = { nextBuyLevel: null, nextSellLevel: null, pendingBuyCount: 0, pendingSellCount: 0 };
+        return ladder ? { ...empty, pendingBuyLevels: [], pendingSellLevels: [] } : empty;
     }
     const sellVariance = config.sellVariance ?? config.gridInterval;
     const legacyBuy = legacyReference - config.gridInterval;
     const legacySell = state.holdings > 0 ? legacyReference + sellVariance : null;
-    return {
+    const legacy = {
         nextBuyLevel: legacyBuy,
         nextSellLevel: legacySell,
-        pendingBuyLevels: [legacyBuy],
-        pendingSellLevels: legacySell != null ? [legacySell] : [],
+        pendingBuyCount: 1,
+        pendingSellCount: legacySell != null ? 1 : 0,
     };
+    return ladder
+        ? { ...legacy, pendingBuyLevels: [legacyBuy], pendingSellLevels: legacySell != null ? [legacySell] : [] }
+        : legacy;
 }
 
 module.exports = {
@@ -532,6 +674,8 @@ module.exports = {
     deleteSession,
     getPortfolioMetrics,
     nearestPendingLevels,
+    capPendingLevels,
+    maxPendingLevelsPerSide,
     docStateToPlain,
     LOCK_DURATION_MS,
 };

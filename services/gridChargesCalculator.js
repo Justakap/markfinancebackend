@@ -152,29 +152,61 @@ function chargesForTrade(trade, segmentClass) {
     return { brokerage, stt, exchangeTxnCharges, sebiFee, stampDuty, gst, total };
 }
 
+const CHARGE_FIELDS = ["brokerage", "stt", "exchangeTxnCharges", "sebiFee", "stampDuty", "gst", "total"];
+
+/**
+ * Bump whenever the rate tables or the formula in chargesForTrade() change.
+ * A session's persisted running charges total (see
+ * gridSimulatorService.getChargesSummary) is only trusted if it was
+ * computed under the same version — otherwise it is recomputed from the
+ * ledger, so a rate correction can never leave stale totals behind.
+ */
+const CHARGES_MODEL_VERSION = 1;
+
+function emptyChargeTotals() {
+    return Object.fromEntries(CHARGE_FIELDS.map((field) => [field, 0]));
+}
+
 /** Sums charges across every FILLED trade (qtyFilled > 0 — a fully
  *  skipped trade never actually executes, so it never incurs a real
- *  charge). Each field rounded to paise for display. */
-function summarizeCharges(trades, segmentClass) {
-    const totals = { brokerage: 0, stt: 0, exchangeTxnCharges: 0, sebiFee: 0, stampDuty: 0, gst: 0, total: 0 };
+ *  charge), WITHOUT rounding. Raw totals are additive, which is what lets a
+ *  running total be extended with only the trades added since it was last
+ *  computed instead of re-summing a ledger that can hold 100K+ rows. */
+function sumChargesRaw(trades, segmentClass) {
+    const totals = emptyChargeTotals();
 
     trades.forEach((trade) => {
         if (!(trade.qtyFilled > 0)) return;
-        const c = chargesForTrade(trade, segmentClass);
-        totals.brokerage += c.brokerage;
-        totals.stt += c.stt;
-        totals.exchangeTxnCharges += c.exchangeTxnCharges;
-        totals.sebiFee += c.sebiFee;
-        totals.stampDuty += c.stampDuty;
-        totals.gst += c.gst;
-        totals.total += c.total;
+        const charges = chargesForTrade(trade, segmentClass);
+        CHARGE_FIELDS.forEach((field) => {
+            totals[field] += charges[field];
+        });
     });
 
-    Object.keys(totals).forEach((key) => {
-        totals[key] = Math.round(totals[key] * 100) / 100;
-    });
-
-    return { ...totals, segmentClass, approximate: !KNOWN_SEGMENTS.has(segmentClass) };
+    return totals;
 }
 
-module.exports = { classifySegmentClass, chargesForTrade, summarizeCharges };
+/** Rounds raw totals to paise for display and tags the segment. */
+function finalizeChargeTotals(rawTotals, segmentClass) {
+    const rounded = {};
+    CHARGE_FIELDS.forEach((field) => {
+        rounded[field] = Math.round((rawTotals[field] || 0) * 100) / 100;
+    });
+    return { ...rounded, segmentClass, approximate: !KNOWN_SEGMENTS.has(segmentClass) };
+}
+
+/** Charges across every FILLED trade, each field rounded to paise. */
+function summarizeCharges(trades, segmentClass) {
+    return finalizeChargeTotals(sumChargesRaw(trades, segmentClass), segmentClass);
+}
+
+module.exports = {
+    classifySegmentClass,
+    chargesForTrade,
+    summarizeCharges,
+    sumChargesRaw,
+    finalizeChargeTotals,
+    emptyChargeTotals,
+    CHARGE_FIELDS,
+    CHARGES_MODEL_VERSION,
+};

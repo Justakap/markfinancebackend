@@ -7,9 +7,13 @@
  * genuinely prove the claim-lock logic, not just assume it).
  */
 const assert = require("assert");
+const { summarizeCharges, CHARGES_MODEL_VERSION } = require("../services/gridChargesCalculator");
 const mongoose = require("mongoose");
 
 const {
+    nearestPendingLevels,
+    capPendingLevels,
+    maxPendingLevelsPerSide,
     createSession,
     getOwnedSession,
     startSessionWithInitialBuy,
@@ -153,12 +157,16 @@ function makeFakeSessionModel() {
     };
 }
 
+// The fake ledger stamps createdAt like Mongoose `timestamps: true`; tests that
+// care about watermark logic swap this for a controllable clock.
+let tradeClock = () => new Date();
+
 function makeFakeTradeModel() {
     const docs = [];
     return {
         docs,
         async insertMany(items) {
-            items.forEach((item) => docs.push({ _id: new mongoose.Types.ObjectId(), ...item }));
+            items.forEach((item) => docs.push({ _id: new mongoose.Types.ObjectId(), createdAt: tradeClock(), ...item }));
             return items;
         },
         find(filter = {}) {
@@ -302,14 +310,195 @@ async function makeActiveSession(userId = new mongoose.Types.ObjectId(), { refer
     });
 
         await test("getChargesSummary (ADR-035) aggregates the display-only charges estimate across the whole ledger, keyed by the session's own segmentClass", async () => {
-        const { GridSimulatorSession, GridSimulatorTrade, session } = await makeActiveSession();
-        await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: session._id, price: 336, eventTimestamp: new Date(2026, 0, 1, 9, 15).toISOString() }); // BUY filled
+        const { GridSimulatorSession, GridSimulatorTrade, session: created } = await makeActiveSession();
+        await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: created._id, price: 336, eventTimestamp: new Date(2026, 0, 1, 9, 15).toISOString() }); // BUY filled
 
-        const charges = await getChargesSummary({ GridSimulatorTrade, sessionId: session._id, segmentClass: "EQUITY_DELIVERY" });
+        const session = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId: created.userId });
+        const charges = await getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass: "EQUITY_DELIVERY" });
         assert.strictEqual(charges.segmentClass, "EQUITY_DELIVERY");
         assert.strictEqual(charges.approximate, false);
         assert.strictEqual(charges.brokerage, 0, "equity delivery brokerage is zero");
         assert.ok(charges.total > 0, "a real filled BUY incurs some real charge (STT/exchange/SEBI/stamp duty)");
+    });
+
+    // Charges are cached as a running total on the session so the detail
+    // endpoint stops re-reading the whole ledger on every request.
+    const SETTLED = () => Date.now() + 60_000; // every row is older than the 30s settle window
+
+    await test("getChargesSummary: the running-total cache gives exactly the from-scratch answer, and later calls read ONLY trades added since", async () => {
+        let t = Date.parse("2026-01-01T10:00:00.000Z");
+        tradeClock = () => new Date(t);
+        try {
+            const { GridSimulatorSession, GridSimulatorTrade, session: created, userId } = await makeActiveSession();
+            t += 1000;
+            await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: created._id, price: 336, eventTimestamp: new Date(2026, 0, 1, 9, 15).toISOString() });
+
+            const finds = [];
+            const realFind = GridSimulatorTrade.find.bind(GridSimulatorTrade);
+            GridSimulatorTrade.find = (filter, ...rest) => {
+                finds.push(filter);
+                return realFind(filter, ...rest);
+            };
+            const charges = async (nowMs) => {
+                const session = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+                return getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass: "EQUITY_DELIVERY", now: () => nowMs });
+            };
+
+            const first = await charges(t + 60_000);
+            assert.strictEqual(finds[0].createdAt, undefined, "first call has no cache, so it does the one-time full pass");
+
+            const reloaded = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+            assert.strictEqual(reloaded.chargesCache.version, CHARGES_MODEL_VERSION);
+
+            const second = await charges(t + 61_000);
+            assert.ok(finds[1].createdAt?.$gt, "second call only asks for trades newer than the cache watermark");
+            assert.deepStrictEqual(second, first, "an unchanged ledger gives an identical answer from the cache");
+
+            // New trades arrive after the watermark -> the cache is extended by just that delta.
+            t += 90_000;
+            await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: created._id, price: 333, eventTimestamp: new Date(2026, 0, 1, 9, 16).toISOString() });
+            const third = await charges(t + 60_000);
+            const fourth = await charges(t + 61_000); // now served from the extended cache
+
+            GridSimulatorTrade.find = realFind;
+            const fromScratch = summarizeCharges(GridSimulatorTrade.docs, "EQUITY_DELIVERY");
+            assert.deepStrictEqual(third, fromScratch, "incremental total must equal a full recomputation over the whole ledger");
+            assert.deepStrictEqual(fourth, fromScratch);
+            assert.ok(third.total > first.total);
+        } finally {
+            tradeClock = () => new Date();
+        }
+    });
+
+    await test("getChargesSummary: a cache written under a different CHARGES_MODEL_VERSION is ignored and rebuilt, never trusted", async () => {
+        const { GridSimulatorSession, GridSimulatorTrade, session: created, userId } = await makeActiveSession();
+        await GridSimulatorSession.findOneAndUpdate(
+            { _id: created._id },
+            { $set: { chargesCache: { version: CHARGES_MODEL_VERSION - 1, countedThrough: new Date(Date.now() + 1000), brokerage: 0, stt: 999, exchangeTxnCharges: 0, sebiFee: 0, stampDuty: 0, gst: 0, total: 999 } } },
+        );
+        const session = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+        const charges = await getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass: "EQUITY_DELIVERY", now: SETTLED });
+        assert.deepStrictEqual(charges, summarizeCharges(GridSimulatorTrade.docs, "EQUITY_DELIVERY"));
+        assert.ok(charges.total < 999, "the bogus stale total must not leak into the answer");
+    });
+
+    await test("getChargesSummary: trades inside the settle window are counted in the response but not yet persisted (a straggling insert can't be skipped forever)", async () => {
+        const { GridSimulatorSession, GridSimulatorTrade, session: created, userId } = await makeActiveSession();
+        const session = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+        const charges = await getChargesSummary({ GridSimulatorSession, GridSimulatorTrade, session, segmentClass: "EQUITY_DELIVERY", now: Date.now });
+        assert.ok(charges.total > 0, "the just-inserted Start BUY is included in the response");
+
+        const reloaded = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+        assert.strictEqual(reloaded.chargesCache.total, 0, "but it isn't folded into the persisted running total until it has settled");
+    });
+
+    await test("getChargesSummary: a failure to persist the cache never fails the request or changes the answer", async () => {
+        const { GridSimulatorSession, GridSimulatorTrade, session: created, userId } = await makeActiveSession();
+        const session = await getOwnedSession({ GridSimulatorSession, sessionId: created._id, userId });
+        const failingSessions = { findOneAndUpdate: async () => { throw new Error("db down"); } };
+        const originalError = console.error;
+        console.error = () => {};
+        try {
+            const charges = await getChargesSummary({ GridSimulatorSession: failingSessions, GridSimulatorTrade, session, segmentClass: "EQUITY_DELIVERY", now: SETTLED });
+            assert.deepStrictEqual(charges, summarizeCharges(GridSimulatorTrade.docs, "EQUITY_DELIVERY"));
+        } finally {
+            console.error = originalError;
+        }
+    });
+
+    await test("processTick: a tick that crosses nothing persists only the three scalar watermark fields, not lots/pending-level arrays/cash", async () => {
+        const { GridSimulatorSession, GridSimulatorTrade, session } = await makeActiveSession();
+        const writes = [];
+        const realUpdate = GridSimulatorSession.findOneAndUpdate.bind(GridSimulatorSession);
+        GridSimulatorSession.findOneAndUpdate = (filter, update, ...rest) => {
+            writes.push(update.$set);
+            return realUpdate(filter, update, ...rest);
+        };
+
+        // 339 is above the first buy level (337) and below the first sell level (343): crosses nothing.
+        const result = await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: session._id, price: 339, eventTimestamp: new Date(2026, 0, 1, 9, 15).toISOString() });
+        assert.strictEqual(result.trades.length, 0);
+
+        const stateWrite = writes[writes.length - 1];
+        const keys = Object.keys(stateWrite).sort();
+        assert.deepStrictEqual(keys, ["processingLockedUntil", "state.lastEventTimestamp", "state.lastPrice", "state.sequence"]);
+
+        const after = await GridSimulatorSession.findOne({ _id: session._id });
+        assert.ok(after.state.lots.length > 0 && after.state.pendingBuyLevels.length > 0, "the untouched arrays are still intact");
+        assert.strictEqual(after.state.lastPrice, 339);
+
+        // ...but a tick that DOES trade still writes the full state.
+        await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: session._id, price: 336, eventTimestamp: new Date(2026, 0, 1, 9, 16).toISOString() });
+        const tradeWrite = writes[writes.length - 1];
+        ["state.lots", "state.pendingBuyLevels", "state.pendingSellLevels", "state.cash", "state.tradeSequence"].forEach((key) => {
+            assert.ok(key in tradeWrite, `${key} must be persisted when a trade happened`);
+        });
+        GridSimulatorSession.findOneAndUpdate = realUpdate;
+    });
+
+    await test("capPendingLevels: keeps the levels NEAREST price on each side, counts what it dropped, and is a no-op under the cap or when disabled", () => {
+        const buys = Array.from({ length: 10 }, (_, i) => 100 - i); // 100 (nearest) ... 91 (farthest)
+        const sells = Array.from({ length: 10 }, (_, i) => 101 + i); // 101 (nearest) ... 110 (farthest)
+        const state = { pendingBuyLevels: [...buys].reverse(), pendingSellLevels: [...sells].reverse(), cash: 5 };
+
+        const capped = capPendingLevels(state, 4);
+        assert.deepStrictEqual([...capped.state.pendingBuyLevels].sort((a, b) => b - a), [100, 99, 98, 97]);
+        assert.deepStrictEqual([...capped.state.pendingSellLevels].sort((a, b) => a - b), [101, 102, 103, 104]);
+        assert.strictEqual(capped.droppedBuy, 6);
+        assert.strictEqual(capped.droppedSell, 6);
+        assert.strictEqual(capped.state.cash, 5, "other state is untouched");
+        assert.strictEqual(state.pendingBuyLevels.length, 10, "input is not mutated");
+
+        assert.strictEqual(capPendingLevels(state, 10).state, state, "exactly at the cap: unchanged");
+        assert.strictEqual(capPendingLevels(state, 0).state, state, "0 disables the cap");
+        assert.strictEqual(maxPendingLevelsPerSide({}), 500);
+        assert.strictEqual(maxPendingLevelsPerSide({ GRID_MAX_PENDING_LEVELS_PER_SIDE: "25" }), 25);
+        assert.strictEqual(maxPendingLevelsPerSide({ GRID_MAX_PENDING_LEVELS_PER_SIDE: "junk" }), 500);
+    });
+
+    await test("processTick: an over-cap ladder is trimmed (farthest first) on a trading tick, the drop is counted on the session, and nearby levels still fire", async () => {
+        const { GridSimulatorSession, GridSimulatorTrade, session } = await makeActiveSession();
+        const doc = await GridSimulatorSession.findOne({ _id: session._id });
+        const far = Array.from({ length: 700 }, (_, i) => 300 - i * 0.05); // 700 buys far below price (all < 337 first level)
+        await GridSimulatorSession.findOneAndUpdate({ _id: session._id }, { $set: { "state.pendingBuyLevels": [...doc.state.pendingBuyLevels, ...far] } });
+
+        const result = await processTick({ GridSimulatorSession, GridSimulatorTrade, sessionId: session._id, price: 336, eventTimestamp: new Date(2026, 0, 1, 9, 16).toISOString() });
+        assert.ok(result.trades.length >= 1, "the nearest level (337) still fires");
+
+        const after = await GridSimulatorSession.findOne({ _id: session._id });
+        assert.strictEqual(after.state.pendingBuyLevels.length, 500);
+        assert.ok(Math.min(...after.state.pendingBuyLevels) > 300 - 700 * 0.05 + 100 * 0.05, "the farthest (lowest) buys were the ones dropped");
+        assert.ok(after.state.droppedBuyLevels > 0 && after.state.droppedSellLevels === 0);
+    });
+
+    await test("nearestPendingLevels: always reports counts; lists only the nearest 20 per side for REST and none for the per-tick push", async () => {
+        const buys = Array.from({ length: 3000 }, (_, i) => 22000 - i * 2); // 3,000 armed buy levels, nearest = 22000
+        const sells = [22010, 22012];
+        const state = { pendingBuyLevels: buys, pendingSellLevels: sells, holdings: 10 };
+        const config = { gridInterval: 2 };
+
+        const rest = nearestPendingLevels({ state, config });
+        assert.strictEqual(rest.nextBuyLevel, 22000);
+        assert.strictEqual(rest.nextSellLevel, 22010);
+        assert.strictEqual(rest.pendingBuyCount, 3000);
+        assert.strictEqual(rest.pendingSellCount, 2);
+        assert.strictEqual(rest.pendingBuyLevels.length, 20);
+        assert.deepStrictEqual(rest.pendingBuyLevels.slice(0, 3), [22000, 21998, 21996], "nearest first");
+        assert.deepStrictEqual(rest.pendingSellLevels, [22010, 22012]);
+
+        const push = nearestPendingLevels({ state, config }, { ladder: false });
+        assert.strictEqual(push.pendingBuyCount, 3000);
+        assert.ok(!("pendingBuyLevels" in push) && !("pendingSellLevels" in push), "the per-tick payload must not carry the arrays");
+        assert.ok(JSON.stringify(push).length < 300, "and so stays tiny regardless of ladder size");
+    });
+
+    await test("nearestPendingLevels handles a not-yet-started session and a huge ladder without blowing the call stack", async () => {
+        assert.deepStrictEqual(
+            nearestPendingLevels({ state: {}, config: { referencePrice: null, gridInterval: 2 } }, { ladder: false }),
+            { nextBuyLevel: null, nextSellLevel: null, pendingBuyCount: 0, pendingSellCount: 0 },
+        );
+        const huge = Array.from({ length: 300000 }, (_, i) => i + 1); // Math.max(...huge) would throw RangeError
+        assert.strictEqual(nearestPendingLevels({ state: { pendingBuyLevels: huge, pendingSellLevels: [] }, config: {} }, { ladder: false }).nextBuyLevel, 300000);
     });
 
     await test("trade ledger sequence numbers never collide across a multi-trade gap event followed by a later event", async () => {

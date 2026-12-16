@@ -71,6 +71,7 @@ function matchFilter(doc, filter = {}) {
         if (cond !== null && typeof cond === "object" && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
             if ("$lte" in cond) return doc[key] != null && new Date(doc[key]).getTime() <= new Date(cond.$lte).getTime();
             if ("$in" in cond) return cond.$in.includes(doc[key]);
+            if ("$gt" in cond) return Number(doc[key]) > Number(cond.$gt);
         }
         if (key === "_id") return String(doc._id) === String(cond);
         if (cond === null) return doc[key] === null || doc[key] === undefined;
@@ -160,7 +161,7 @@ function makeFakeModels() {
 
     const GridSimulatorTrade = {
         async insertMany(items) {
-            items.forEach((item) => trades.push({ _id: new mongoose.Types.ObjectId(), ...item }));
+            items.forEach((item) => trades.push({ _id: new mongoose.Types.ObjectId(), createdAt: new Date(), ...item }));
             return items;
         },
         find(filter = {}) {
@@ -800,6 +801,45 @@ function validConfigBody(overrides = {}) {
         const res = fakeRes();
         await handle({ user: { mongoId: other }, params: { sessionId }, body: { quantityPerLevel: 10 } }, res);
         assert.strictEqual(res.statusCode, 404);
+    });
+
+    await test("GET /sessions/:sessionId reports the armed-level counts but lists only the nearest 20 per side (bounded payload on a deep ladder)", async () => {
+        const models = makeFakeModels();
+        const router = makeRouter(models);
+        const userId = new mongoose.Types.ObjectId();
+        const createRes = fakeRes();
+        await finalHandlerFor(router, "post", "/v2/grid-simulator/sessions")({ user: { mongoId: userId }, body: validConfigBody() }, createRes);
+        const sessionId = createRes.body.session.sessionId;
+        await finalHandlerFor(router, "post", "/v2/grid-simulator/sessions/:sessionId/start")({ user: { mongoId: userId }, params: { sessionId } }, fakeRes());
+
+        const deepLadder = Array.from({ length: 2500 }, (_, i) => 337 - i * 3);
+        await models.GridSimulatorSession.findOneAndUpdate({ _id: sessionId }, { $set: { "state.pendingBuyLevels": deepLadder } });
+
+        const res = fakeRes();
+        await finalHandlerFor(router, "get", "/v2/grid-simulator/sessions/:sessionId")({ user: { mongoId: userId }, params: { sessionId } }, res);
+        assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
+        assert.strictEqual(res.body.state.pendingBuyCount, 2500);
+        assert.strictEqual(res.body.state.pendingBuyLevels.length, 20);
+        assert.strictEqual(res.body.state.nextBuyLevel, 337);
+        assert.ok(JSON.stringify(res.body).length < 6000, "the detail response stays small however deep the ladder gets");
+    });
+
+    await test("GET /sessions/:sessionId serves charges from the session's running-total cache and persists it for the next request", async () => {
+        const models = makeFakeModels();
+        const router = makeRouter(models);
+        const userId = new mongoose.Types.ObjectId();
+        const createRes = fakeRes();
+        await finalHandlerFor(router, "post", "/v2/grid-simulator/sessions")({ user: { mongoId: userId }, body: validConfigBody() }, createRes);
+        const sessionId = createRes.body.session.sessionId;
+        await finalHandlerFor(router, "post", "/v2/grid-simulator/sessions/:sessionId/start")({ user: { mongoId: userId }, params: { sessionId } }, fakeRes());
+
+        const detail = finalHandlerFor(router, "get", "/v2/grid-simulator/sessions/:sessionId");
+        const first = fakeRes();
+        await detail({ user: { mongoId: userId }, params: { sessionId } }, first);
+        assert.ok(first.body.charges.total > 0, "the Start BUY incurs charges");
+
+        const stored = await models.GridSimulatorSession.findOne({ _id: sessionId });
+        assert.ok(stored.chargesCache && stored.chargesCache.version != null, "the running total was persisted on the session");
     });
 
     // --- DELETE .../sessions/:sessionId ---
